@@ -55,3 +55,5 @@ mainframer
 # exclude file created by the flatten plugin
 .flattened-pom.xml
 .java-version
+
+.claude
