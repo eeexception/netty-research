@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * Reproduces the off-heap chunk leak reported against {@link AdaptiveByteBufAllocator} under
@@ -55,6 +56,26 @@ public class AdaptiveByteBufAllocatorChunkLeakTest {
      */
     private static final int SEGMENT_SIZE = 4096;
     private static final int SEGMENTS_PER_CHUNK = 32;
+    private static final int CHUNK_SIZE = SEGMENT_SIZE * SEGMENTS_PER_CHUNK;   // MIN_CHUNK_SIZE = 128KiB
+
+    /**
+     * Mirrors the production default at AdaptivePoolingAllocator.java:125. Kept local rather
+     * than exposing the private constant: if the production default changes, this test's
+     * assertion message will show the exact chunk-count mismatch, which is more diagnostic
+     * than a silently-adjusted bound.
+     * <p>
+     * JCTools {@code MpmcArrayQueue} rounds capacity up to the next power of two
+     * ({@code ConcurrentCircularArrayQueue} uses {@code Pow2.roundToPowerOfTwo}). On a
+     * 12-core host the requested 24 becomes an actual capacity of 32. The overflow test must
+     * exceed the <em>rounded</em> capacity or {@code queue.offer()} will never return false.
+     */
+    private static final int CHUNK_REUSE_QUEUE =
+            Math.max(2, NettyRuntime.availableProcessors() * 2);
+    private static final int QUEUE_ACTUAL_CAPACITY = roundToPowerOfTwo(CHUNK_REUSE_QUEUE);
+
+    private static int roundToPowerOfTwo(int v) {
+        return 1 << 32 - Integer.numberOfLeadingZeros(v - 1);
+    }
 
     /**
      * We deliberately over-subscribe relative to {@code MAX_STRIPES} (2 * nCPU) so that threads
@@ -225,5 +246,210 @@ public class AdaptiveByteBufAllocatorChunkLeakTest {
                 "thread-local chunks stranded in ConcurrentQueueChunkCache after drain: " +
                 (residual >> 10) + " KiB still held. freeChunkReuseQueue() uses pollChunk() " +
                 "which cannot return exhausted chunks — they rotate until the loop gives up.");
+    }
+
+    /**
+     * Refactor-safety test for the {@code ChunkCache.offerChunk()} contract.
+     * <p>
+     * Before the fix, {@code Chunk.releaseFromMagazine()} checked {@code offerToQueue()}'s
+     * boolean return and called {@code markToDeallocate()} itself on rejection. After the
+     * fix, {@code offerChunk()} is {@code void} and the caller checks nothing — the cache
+     * is contractually obliged to mark any chunk it cannot retain.
+     * <p>
+     * This test exercises the queue-full path deterministically (single thread, no races):
+     * sequential allocation on a single shared magazine pushes each exhausted chunk into the
+     * bounded queue; once full, further offers are rejected. Pre-fix and post-fix both pass.
+     * A future change that drops the {@code markToDeallocate()} call in {@code offerChunk()}
+     * will leak every rejected chunk with {@code state == AVAILABLE} and fail this test.
+     */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    public void offerChunkMustMarkToDeallocateWhenQueueRejectsOverflow() {
+        // Plain threads only, shared magazines. The JUnit thread goes through the concurrent
+        // path at :408-427 with INITIAL_MAGAZINES == 1 and no contention → always magazines[0].
+        assumeFalse(Thread.currentThread() instanceof FastThreadLocalThread,
+                "test requires the shared-magazine path; FTLT would get a thread-local one");
+        final AdaptiveByteBufAllocator alloc = new AdaptiveByteBufAllocator(false, false);
+        final ByteBufAllocatorMetric metric = alloc.metric();
+
+        // Exhaust exactly this many chunks while holding every segment. Each exhaustion
+        // triggers releaseFromMagazine() → group.offerChunk() → chunkCache.offerChunk().
+        // The first QUEUE_ACTUAL_CAPACITY land in the queue (JCTools rounds up); the rest
+        // hit queue.offer() == false.
+        final int overflow = 4;
+        final int chunkCount = QUEUE_ACTUAL_CAPACITY + overflow;
+        final ByteBuf[] held = new ByteBuf[chunkCount * SEGMENTS_PER_CHUNK];
+
+        for (int i = 0; i < held.length; i++) {
+            // maxCapacity == SEGMENT_SIZE: pins allocation to the 4KB size class, no adaptive
+            // growth into a different MagazineGroup.
+            held[i] = alloc.heapBuffer(SEGMENT_SIZE, SEGMENT_SIZE);
+        }
+
+        // Snapshot: every chunk we've touched is live (cached or current or marked-but-buffers-held).
+        final long peak = metric.usedHeapMemory();
+
+        for (ByteBuf b : held) {
+            b.release();
+        }
+
+        // Correct behaviour: cached chunks stay (state == AVAILABLE, that's the pool working),
+        // marked chunks deallocate on last release. Residual is bounded by:
+        //   QUEUE_ACTUAL_CAPACITY queued chunks  +  1 magazine `current`  +  1 `nextInLine`
+        // The overflow chunks must NOT appear in the residual — they were rejected, marked,
+        // and every segment release saw state != AVAILABLE → last one fired deallocate().
+        //
+        // If offerChunk() drops the markToDeallocate() on rejection, overflow chunks sit
+        // with state == AVAILABLE and no queue reference → releaseSegment() sees AVAILABLE
+        // and never arms the dealloc path → residual equals peak.
+        final long residual = metric.usedHeapMemory();
+        final long cachedBound = (long) (QUEUE_ACTUAL_CAPACITY + 2) * CHUNK_SIZE;
+        final long reclaimed = peak - residual;
+        final long minReclaim = (long) (overflow - 2) * CHUNK_SIZE;
+
+        assertTrue(reclaimed >= minReclaim,
+                "rejected chunks were not marked for deallocation: reclaimed " +
+                (reclaimed >> 10) + " KiB of " + (peak >> 10) + " KiB peak " +
+                "(" + chunkCount + " chunks allocated, queue capacity " + QUEUE_ACTUAL_CAPACITY + "). " +
+                "ConcurrentQueueChunkCache.offerChunk() must call markToDeallocate() when " +
+                "queue.offer() returns false — releaseFromMagazine() no longer checks.");
+        assertTrue(residual <= cachedBound,
+                "residual " + (residual >> 10) + " KiB exceeds cache bound " +
+                (cachedBound >> 10) + " KiB — overflow chunks leaked with state=AVAILABLE.");
+    }
+
+    /**
+     * Refactor-safety test for {@code MagazineGroup.offerChunk()}'s {@code freed} branch.
+     * <p>
+     * Before the fix, {@code if (freed) return false} propagated through {@code offerToQueue()}
+     * to {@code releaseFromMagazine()} which marked. After the fix, the branch marks directly.
+     * This test proves the invariant survived the move.
+     * <p>
+     * Different code path from {@code threadLocalChunksMustDrainOnThreadExitEvenWhenExhausted}:
+     * that test's chunks sit in the queue and are reached via {@code pollAnyChunk()}. Here the
+     * chunk never enters the queue — it's the magazine's {@code current} at exit time, and
+     * reaches {@code group.offerChunk()} via {@code Magazine.free() → current.releaseFromMagazine()},
+     * where the {@code freed} check at line 468 fires before the queue is ever touched.
+     */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    public void currentChunkMustDrainOnThreadExitWhenPartiallyUsed() throws Exception {
+        final AdaptiveByteBufAllocator alloc = new AdaptiveByteBufAllocator(false, true);
+        final ByteBufAllocatorMetric metric = alloc.metric();
+
+        // Half a chunk: current stays attached to the magazine, never hits releaseFromMagazine()
+        // during allocation. hasRemainingCapacity() would return true, so the queue-drain test
+        // wouldn't distinguish pollAnyChunk() from pollChunk() here — this chunk is found via
+        // the freed-branch, not the drain loop.
+        final int allocCount = SEGMENTS_PER_CHUNK / 2;
+        final ByteBuf[] handedOff = new ByteBuf[allocCount];
+        final CountDownLatch allocated = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        Thread worker = new FastThreadLocalThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (int i = 0; i < allocCount; i++) {
+                        handedOff[i] = alloc.heapBuffer(SEGMENT_SIZE, SEGMENT_SIZE);
+                    }
+                } catch (Throwable t) {
+                    failure.set(t);
+                } finally {
+                    allocated.countDown();
+                }
+                // Return → FastThreadLocalRunnable.finally → onRemoval() → MagazineGroup.free():
+                //   freed = true                                           (:486)
+                //   threadLocalMagazine.free() → Magazine.free()
+                //     → current.releaseFromMagazine()                      (:1066)
+                //       → mag.offerToQueue(this) → group.offerChunk(chunk)
+                //         → if (freed) { chunk.markToDeallocate(); return; }  (:468-471)
+                //   freeChunkReuseQueue(ownerThread)                        (:502 — finds empty queue)
+                //
+                // markToDeallocate() publishes state = localFreeList.size() = 16 (unallocated half).
+                // Dealloc doesn't fire yet: 16 + 0 != 32. It arms releaseSegment() instead.
+            }
+        }, "adaptive-leak-current-worker");
+        worker.start();
+        assertTrue(allocated.await(10, TimeUnit.SECONDS));
+        worker.join();
+
+        Throwable t = failure.get();
+        if (t != null) {
+            fail("worker threw", t);
+        }
+
+        // Sanity: exactly one chunk was ever allocated.
+        assertEquals(CHUNK_SIZE, metric.usedHeapMemory(),
+                "expected exactly one live chunk before release");
+
+        // Non-owner releases → externalFreeList.offer() → reads state == 16 (not AVAILABLE)
+        // → deallocateIfNeeded(16) → 16 + externalFreeList.size(). After the 16th release:
+        // 16 + 16 == 32 == segments → CAS to DEALLOCATED → deallocate() → delegate released.
+        for (ByteBuf b : handedOff) {
+            b.release();
+        }
+
+        long residual = metric.usedHeapMemory();
+        assertEquals(0, residual,
+                "magazine's current chunk stranded after thread exit: " + (residual >> 10) +
+                " KiB still held. MagazineGroup.offerChunk() must markToDeallocate() when " +
+                "freed == true — releaseFromMagazine() no longer checks the return.");
+    }
+
+    /**
+     * Refactor-safety companion covering both teardown paths together: a mix of exhausted
+     * chunks in the queue (reached via {@code pollAnyChunk()}) and a partially-used
+     * {@code current} (reached via the {@code freed} branch). Proves the two paths compose.
+     * <p>
+     * {@code allocCount} is deliberately off the chunk boundary: the quotient lands in the
+     * queue as exhausted chunks, the remainder stays as {@code current}. The existing single-path
+     * tests would both pass if one path were correct and the other silently fell through to it;
+     * this test requires both to independently mark.
+     */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    public void allThreadLocalChunksMustDrainOnThreadExitRegardlessOfCapacity() throws Exception {
+        final AdaptiveByteBufAllocator alloc = new AdaptiveByteBufAllocator(false, true);
+        final ByteBufAllocatorMetric metric = alloc.metric();
+
+        // 3 full chunks → queue (exhausted, need pollAnyChunk())
+        // + half chunk   → current (has capacity, needs freed-branch)
+        final int allocCount = SEGMENTS_PER_CHUNK * 3 + SEGMENTS_PER_CHUNK / 2;
+        final ByteBuf[] handedOff = new ByteBuf[allocCount];
+        final CountDownLatch allocated = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        Thread worker = new FastThreadLocalThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (int i = 0; i < allocCount; i++) {
+                        handedOff[i] = alloc.heapBuffer(SEGMENT_SIZE, SEGMENT_SIZE);
+                    }
+                } catch (Throwable t) {
+                    failure.set(t);
+                } finally {
+                    allocated.countDown();
+                }
+            }
+        }, "adaptive-leak-mixed-worker");
+        worker.start();
+        assertTrue(allocated.await(10, TimeUnit.SECONDS));
+        worker.join();
+
+        Throwable t = failure.get();
+        if (t != null) {
+            fail("worker threw", t);
+        }
+
+        for (ByteBuf b : handedOff) {
+            b.release();
+        }
+
+        long residual = metric.usedHeapMemory();
+        assertEquals(0, residual,
+                "mixed teardown leaked " + (residual >> 10) + " KiB: either queued exhausted " +
+                "chunks (pollAnyChunk path) or current chunk (freed-branch path) was not marked.");
     }
 }
