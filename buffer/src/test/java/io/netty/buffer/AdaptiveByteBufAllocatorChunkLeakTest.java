@@ -16,6 +16,7 @@
 package io.netty.buffer;
 
 import io.netty.util.NettyRuntime;
+import io.netty.util.concurrent.FastThreadLocalThread;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -24,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -150,5 +152,78 @@ public class AdaptiveByteBufAllocatorChunkLeakTest {
                 "(warmup=" + (afterWarmup >> 20) + " MiB, sustained=" + (afterSustained >> 20) + " MiB). " +
                 "SizeClassedChunks are being dropped from ConcurrentQueueChunkCache with state=AVAILABLE " +
                 "and can never reach deallocate().");
+    }
+
+    /**
+     * Deterministic (non-racy) companion to the test above: exercises the second leak path in
+     * {@code freeChunkReuseQueue()}, which drains via {@code pollChunk()}. {@code pollChunk()}
+     * has allocation semantics — it skips chunks where {@code hasRemainingCapacity()} is false
+     * by rotating them through the queue. For a thread-local chunk, that check at
+     * {@code :1347-1349} inspects only {@code localFreeList}; segments returned cross-thread
+     * to {@code externalFreeList} are invisible. If a {@link FastThreadLocalThread} exits while
+     * an exhausted chunk sits in its queue, the drain loop spins {@code CHUNK_REUSE_QUEUE} times,
+     * gets null, and stops — with the chunk still queued and {@code state == AVAILABLE}.
+     * The {@code ownerThread = null} GC-break at {@code :513} never runs for exactly the chunks
+     * that need it most.
+     * <p>
+     * No application bug required: allocating on an event-loop thread, handing the buffer to a
+     * transport thread, then scaling the event-loop group down is normal Netty operation.
+     */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    public void threadLocalChunksMustDrainOnThreadExitEvenWhenExhausted() throws Exception {
+        // useCacheForNonEventLoopThreads = true: FastThreadLocalThread gets thread-local magazines.
+        final AdaptiveByteBufAllocator alloc = new AdaptiveByteBufAllocator(false, true);
+        final ByteBufAllocatorMetric metric = alloc.metric();
+
+        // Five chunks worth guarantees several exhausted chunks cycle through the queue
+        // regardless of where Magazine.allocate() parks current / nextInLine. Magazine.free()
+        // pushes current into the queue during teardown (:1031) so it shares the same fate.
+        final int allocCount = SEGMENTS_PER_CHUNK * 5;
+        final ByteBuf[] handedOff = new ByteBuf[allocCount];
+        final CountDownLatch allocated = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        // FastThreadLocalThread(Runnable) wraps with FastThreadLocalRunnable → willCleanupFastThreadLocals()
+        // returns true → :263 grants thread-local magazines → onRemoval() fires in the finally block.
+        Thread worker = new FastThreadLocalThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (int i = 0; i < allocCount; i++) {
+                        handedOff[i] = alloc.heapBuffer(SEGMENT_SIZE, SEGMENT_SIZE);
+                    }
+                } catch (Throwable t) {
+                    failure.set(t);
+                } finally {
+                    allocated.countDown();
+                }
+                // Return here: FastThreadLocalRunnable.finally → removeAll() → onRemoval()
+                // → MagazineGroup.free() → Magazine.free() → freeChunkReuseQueue().
+                // Exhausted chunks in the queue are invisible to pollChunk(); drain stops short.
+            }
+        }, "adaptive-leak-tl-worker");
+        worker.start();
+        assertTrue(allocated.await(10, TimeUnit.SECONDS));
+        worker.join();   // JLS 17.4.5: join() happens-after all actions in worker, drain included
+
+        Throwable t = failure.get();
+        if (t != null) {
+            fail("worker threw", t);
+        }
+
+        // Every segment now returns on a non-owner thread → externalFreeList.offer()
+        // → reads state. If the chunk was marked during drain: state != AVAILABLE, last
+        // release triggers deallocate(). If the chunk was stranded: state == AVAILABLE
+        // forever, segment pushes are no-ops, 128KiB pinned.
+        for (ByteBuf b : handedOff) {
+            b.release();
+        }
+
+        long residual = metric.usedHeapMemory();
+        assertEquals(0, residual,
+                "thread-local chunks stranded in ConcurrentQueueChunkCache after drain: " +
+                (residual >> 10) + " KiB still held. freeChunkReuseQueue() uses pollChunk() " +
+                "which cannot return exhausted chunks — they rotate until the loop gives up.");
     }
 }

@@ -464,21 +464,22 @@ final class AdaptivePoolingAllocator {
             return chunkCache.pollChunk(size);
         }
 
-        boolean offerChunk(Chunk chunk) {
+        void offerChunk(Chunk chunk) {
             if (freed) {
-                return false;
+                chunk.markToDeallocate();
+                return;
             }
 
             if (chunk.hasUnprocessedFreelistEntries()) {
                 chunk.processFreelistEntries();
             }
-            boolean isAdded = chunkCache.offerChunk(chunk);
+            chunkCache.offerChunk(chunk);
 
-            if (freed && isAdded) {
-                // Help to free the reuse queue.
+            if (freed) {
+                // Raced with free(): our chunk may have landed after free() finished draining.
+                // Help drain again — pollAnyChunk() on an empty queue is a single volatile read.
                 freeChunkReuseQueue(ownerThread);
             }
-            return isAdded;
         }
 
         private void free() {
@@ -503,7 +504,12 @@ final class AdaptivePoolingAllocator {
 
         private void freeChunkReuseQueue(Thread ownerThread) {
             Chunk chunk;
-            while ((chunk = chunkCache.pollChunk(0)) != null) {
+            // pollAnyChunk(): pollChunk() has allocation semantics and skips chunks where
+            // hasRemainingCapacity() is false, leaving them stranded with state == AVAILABLE.
+            // For thread-local chunks that only checks localFreeList (:1347-1349) — segments
+            // returned cross-thread to externalFreeList are invisible, so a chunk whose buffers
+            // were handed to another thread looks permanently exhausted to the drain.
+            while ((chunk = chunkCache.pollAnyChunk()) != null) {
                 if (ownerThread != null && chunk instanceof SizeClassedChunk) {
                     SizeClassedChunk threadLocalChunk = (SizeClassedChunk) chunk;
                     assert ownerThread == threadLocalChunk.ownerThread;
@@ -517,9 +523,22 @@ final class AdaptivePoolingAllocator {
         }
     }
 
+    /**
+     * Cache contract: ownership transfers to the cache on {@link #offerChunk(Chunk)}. The cache
+     * is responsible for calling {@link Chunk#markToDeallocate()} on any chunk it cannot retain —
+     * callers hand off unconditionally and never need to check a result. This prevents the class
+     * of leak where a {@link SizeClassedChunk} with {@code state == AVAILABLE} is dropped through
+     * a lossy bounded queue and can never reach {@code deallocate()}.
+     */
     private interface ChunkCache {
+        /** Poll a chunk suitable for allocation. May skip chunks with no free segments. */
         Chunk pollChunk(int size);
-        boolean offerChunk(Chunk chunk);
+
+        /** Poll any cached chunk regardless of remaining capacity. For drain/teardown only. */
+        Chunk pollAnyChunk();
+
+        /** Hand chunk ownership to the cache. The cache marks-to-deallocate on rejection. */
+        void offerChunk(Chunk chunk);
     }
 
     private static final class ConcurrentQueueChunkCache implements ChunkCache {
@@ -542,14 +561,25 @@ final class AdaptivePoolingAllocator {
                 if (chunk.hasRemainingCapacity()) {
                     return chunk;
                 }
-                queue.offer(chunk);
+                // Rotate through the same guarded hand-off every external caller uses: the
+                // bounded MpmcArrayQueue can reject under concurrent releaseFromMagazine()
+                // pressure, and a dropped SizeClassedChunk is unrecoverable (state stays
+                // AVAILABLE forever, releaseSegment() will never arm deallocation).
+                offerChunk(chunk);
             }
             return null;
         }
 
         @Override
-        public boolean offerChunk(Chunk chunk) {
-            return queue.offer((SizeClassedChunk) chunk);
+        public SizeClassedChunk pollAnyChunk() {
+            return queue.poll();
+        }
+
+        @Override
+        public void offerChunk(Chunk chunk) {
+            if (!queue.offer((SizeClassedChunk) chunk)) {
+                chunk.markToDeallocate();
+            }
         }
     }
 
@@ -603,7 +633,13 @@ final class AdaptivePoolingAllocator {
         }
 
         @Override
-        public boolean offerChunk(Chunk chunk) {
+        public Chunk pollAnyChunk() {
+            IntEntry<Chunk> entry = chunks.pollCeilingEntry(0);
+            return entry != null ? entry.getValue() : null;
+        }
+
+        @Override
+        public void offerChunk(Chunk chunk) {
             chunks.put(chunk.remainingCapacity(), chunk);
 
             int size = chunks.size();
@@ -637,7 +673,6 @@ final class AdaptivePoolingAllocator {
                 }
                 size = chunks.size();
             }
-            return true;
         }
     }
 
@@ -1046,8 +1081,8 @@ final class AdaptivePoolingAllocator {
             return buf;
         }
 
-        boolean offerToQueue(Chunk chunk) {
-            return group.offerChunk(chunk);
+        void offerToQueue(Chunk chunk) {
+            group.offerChunk(chunk);
         }
     }
 
@@ -1130,9 +1165,7 @@ final class AdaptivePoolingAllocator {
             // We can therefor put them in the shared queue as soon as the magazine is done with this chunk.
             Magazine mag = magazine;
             detachFromMagazine();
-            if (!mag.offerToQueue(this)) {
-                markToDeallocate();
-            }
+            mag.offerToQueue(this);
         }
 
         /**
