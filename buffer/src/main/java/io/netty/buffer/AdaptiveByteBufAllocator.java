@@ -32,12 +32,36 @@ public final class AdaptiveByteBufAllocator extends AbstractByteBufAllocator
         implements ByteBufAllocatorMetricProvider, ByteBufAllocatorMetric {
     private static final InternalLogger logger = InternalLoggerFactory.getInstance(AdaptiveByteBufAllocator.class);
     private static final boolean DEFAULT_USE_CACHED_MAGAZINES_FOR_NON_EVENT_LOOP_THREADS;
+    private static final long DIRECT_CHUNK_MEMORY_LIMIT;
+    private static final long HEAP_CHUNK_MEMORY_LIMIT;
 
     static {
         DEFAULT_USE_CACHED_MAGAZINES_FOR_NON_EVENT_LOOP_THREADS = SystemPropertyUtil.getBoolean(
                 "io.netty.allocator.useCachedMagazinesForNonEventLoopThreads", false);
         logger.debug("-Dio.netty.allocator.useCachedMagazinesForNonEventLoopThreads: {}",
                      DEFAULT_USE_CACHED_MAGAZINES_FOR_NON_EVENT_LOOP_THREADS);
+
+        // Guardrail: soft cap on live chunk memory. At newChunkAllocation() time, if total
+        // chunk memory exceeds the limit, one cached chunk is evicted (marked-to-deallocate)
+        // from the calling group's cache. Caps cache bloat; cannot cap application-held memory.
+        // Default: disabled. Separate knobs because the two pools have independent budgets —
+        // direct OOM is uncatchable, heap OOM triggers GC.
+        DIRECT_CHUNK_MEMORY_LIMIT = SystemPropertyUtil.getLong(
+                "io.netty.allocator.adaptiveDirectChunkMemoryLimit",
+                defaultLimit(PlatformDependent.maxDirectMemory()));
+        HEAP_CHUNK_MEMORY_LIMIT = SystemPropertyUtil.getLong(
+                "io.netty.allocator.adaptiveHeapChunkMemoryLimit",
+                defaultLimit(Runtime.getRuntime().maxMemory()));
+        logger.debug("-Dio.netty.allocator.adaptiveDirectChunkMemoryLimit: {}", DIRECT_CHUNK_MEMORY_LIMIT);
+        logger.debug("-Dio.netty.allocator.adaptiveHeapChunkMemoryLimit: {}", HEAP_CHUNK_MEMORY_LIMIT);
+    }
+
+    private static long defaultLimit(long max) {
+        // Disabled by default. If the platform exposes a bound, operators can opt in via
+        // sysprop. Unbounded platforms (max <= 0 or Long.MAX_VALUE) have no safe default.
+        // PooledByteBufAllocator's implicit cap is maxDirectMemory / chunkSize / 6 arenas;
+        // Adaptive's working set is harder to predict, so we don't guess — operators decide.
+        return -1;
     }
 
     private final AdaptivePoolingAllocator direct;
@@ -53,8 +77,10 @@ public final class AdaptiveByteBufAllocator extends AbstractByteBufAllocator
 
     public AdaptiveByteBufAllocator(boolean preferDirect, boolean useCacheForNonEventLoopThreads) {
         super(preferDirect);
-        direct = new AdaptivePoolingAllocator(new DirectChunkAllocator(this), useCacheForNonEventLoopThreads);
-        heap = new AdaptivePoolingAllocator(new HeapChunkAllocator(this), useCacheForNonEventLoopThreads);
+        direct = new AdaptivePoolingAllocator(
+                new DirectChunkAllocator(this), useCacheForNonEventLoopThreads, DIRECT_CHUNK_MEMORY_LIMIT);
+        heap = new AdaptivePoolingAllocator(
+                new HeapChunkAllocator(this), useCacheForNonEventLoopThreads, HEAP_CHUNK_MEMORY_LIMIT);
     }
 
     @Override

@@ -189,8 +189,22 @@ final class AdaptivePoolingAllocator {
     private final FastThreadLocal<MagazineGroup[]> threadLocalGroup;
 
     AdaptivePoolingAllocator(ChunkAllocator chunkAllocator, boolean useCacheForNonEventLoopThreads) {
+        this(chunkAllocator, useCacheForNonEventLoopThreads, -1);
+    }
+
+    /**
+     * @param chunkMemoryLimit soft cap on total live chunk memory, in bytes. When
+     *        {@link ChunkRegistry#totalCapacity()} exceeds this at the point of
+     *        {@code newChunkAllocation()}, one cached chunk is evicted (marked-to-deallocate)
+     *        from the calling group's cache before the new chunk is created. The eviction arms
+     *        deallocation — memory is reclaimed once the application releases the chunk's
+     *        outstanding buffers. This caps cache bloat; it cannot cap application-held memory.
+     *        Pass {@code <= 0} to disable.
+     */
+    AdaptivePoolingAllocator(ChunkAllocator chunkAllocator, boolean useCacheForNonEventLoopThreads,
+                             long chunkMemoryLimit) {
         this.chunkAllocator = ObjectUtil.checkNotNull(chunkAllocator, "chunkAllocator");
-        chunkRegistry = new ChunkRegistry();
+        chunkRegistry = new ChunkRegistry(chunkMemoryLimit);
         sizeClassedMagazineGroups = createMagazineGroupSizeClasses(this, false);
         largeBufferMagazineGroup = new MagazineGroup(
                 this, chunkAllocator, new BuddyChunkManagementStrategy(), false);
@@ -352,7 +366,9 @@ final class AdaptivePoolingAllocator {
         }
     }
 
-    private void free() {
+    // package-private for tests: ConcurrentSkipListChunkCache.pollAnyChunk() is only reachable
+    // via finalize() → here; relying on GC timing for coverage is not acceptable.
+    void free() {
         largeBufferMagazineGroup.free();
     }
 
@@ -462,6 +478,27 @@ final class AdaptivePoolingAllocator {
 
         Chunk pollChunk(int size) {
             return chunkCache.pollChunk(size);
+        }
+
+        /**
+         * Guardrail: if total live chunk memory has crossed the configured limit, evict one
+         * cached chunk before the caller allocates a fresh one. Called immediately before
+         * {@code newChunkAllocation()} — the cold path, already under the magazine's
+         * {@code allocationLock}. The eviction uses {@link ChunkCache#pollAnyChunk()} so it
+         * reaches exhausted chunks (the ones most worth shedding: they're unusable until the
+         * app releases their segments, at which point the mark here lets them deallocate
+         * instead of sitting in the cache waiting for a poll that will never prefer them).
+         * <p>
+         * When the limit is disabled ({@code <= 0}), {@code isOverLimit()} is a single
+         * predictable branch; no {@code LongAdder.sum()} cost.
+         */
+        void evictIfOverLimit() {
+            if (allocator.chunkRegistry.isOverLimit()) {
+                Chunk chunk = chunkCache.pollAnyChunk();
+                if (chunk != null) {
+                    chunk.markToDeallocate();
+                }
+            }
         }
 
         void offerChunk(Chunk chunk) {
@@ -989,6 +1026,7 @@ final class AdaptivePoolingAllocator {
             // Now try to poll from the central queue first
             curr = group.pollChunk(size);
             if (curr == null) {
+                group.evictIfOverLimit();
                 curr = chunkController.newChunkAllocation(size, this);
             } else {
                 curr.attachToMagazine(this);
@@ -1003,6 +1041,7 @@ final class AdaptivePoolingAllocator {
                         // This method will release curr if this is not the case
                         transferToNextInLineOrRelease(curr);
                     }
+                    group.evictIfOverLimit();
                     curr = chunkController.newChunkAllocation(size, this);
                 }
             }
@@ -1088,9 +1127,20 @@ final class AdaptivePoolingAllocator {
 
     private static final class ChunkRegistry {
         private final LongAdder totalCapacity = new LongAdder();
+        private final long memoryLimit;
+
+        ChunkRegistry(long memoryLimit) {
+            this.memoryLimit = memoryLimit;
+        }
 
         public long totalCapacity() {
             return totalCapacity.sum();
+        }
+
+        // LongAdder.sum() is not free but this only runs on the newChunkAllocation() cold path,
+        // gated on memoryLimit > 0 so it's a single predictable branch when the guardrail is off.
+        boolean isOverLimit() {
+            return memoryLimit > 0 && totalCapacity.sum() > memoryLimit;
         }
 
         public void add(Chunk chunk) {
