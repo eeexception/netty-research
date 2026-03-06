@@ -133,6 +133,33 @@ final class AdaptivePoolingAllocator {
             "io.netty.allocator.magazineBufferQueueCapacity", 1024);
 
     /**
+     * Guardrail: upper bound on the number of pooled chunks a single {@link AdaptivePoolingAllocator}
+     * instance may hold live before {@link ChunkRegistry} logs a one-shot warning.
+     * <p>
+     * Each {@code SizeClassedChunk} must at all times be either (a) attached to a {@link Magazine},
+     * (b) resident in a {@link ChunkCache}, or (c) already marked via {@code markToDeallocate()}.
+     * A chunk that satisfies none of these is orphaned and will never deallocate — the state machine
+     * only begins tracking segment returns once marked. The only legitimate parking slots are therefore:
+     * <ul>
+     *   <li>{@code MAX_STRIPES * 2} magazine slots ({@code current} + {@code nextInLine}) per group</li>
+     *   <li>{@link #CHUNK_REUSE_QUEUE} queue slots per group</li>
+     *   <li>One group per size class plus the large-buffer group</li>
+     * </ul>
+     * The default multiplies this by 4 to cover thread-local magazine groups (one set per event-loop
+     * thread) and transient over-commit during magazine-array expansion. Exceeding the ceiling does not
+     * throw — it logs and continues — because the pathology may be a legitimate workload, but it will
+     * always precede {@code OutOfDirectMemoryError} by enough margin that monitoring can act.
+     * <p>
+     * Set to {@code <= 0} to disable.
+     */
+    private static final int POOLED_CHUNK_COUNT_CEILING = SystemPropertyUtil.getInt(
+            "io.netty.allocator.adaptive.pooledChunkCountCeiling",
+            // SIZE_CLASSES_COUNT is not yet initialised here; use the literal array length.
+            (16 + 1) * (MAX_STRIPES * 2 + CHUNK_REUSE_QUEUE) * 4);
+
+    private static final InternalLogger logger = InternalLoggerFactory.getInstance(AdaptivePoolingAllocator.class);
+
+    /**
      * The size classes are chosen based on the following observation:
      * <p>
      * Most allocations, particularly ones above 256 bytes, aim to be a power-of-2. However, many use cases, such
@@ -542,7 +569,15 @@ final class AdaptivePoolingAllocator {
                 if (chunk.hasRemainingCapacity()) {
                     return chunk;
                 }
-                queue.offer(chunk);
+                // The queue is bounded (MpmcArrayQueue). Between our poll() above and this re-offer,
+                // a concurrent releaseFromMagazine() may have filled the slot we vacated; offer()
+                // then returns false and the chunk would be silently orphaned — still in state
+                // AVAILABLE, so releaseSegment() never triggers deallocation. Marking it here
+                // restores the invariant that every chunk removed from the cache is either returned
+                // to the caller or explicitly handed off for reclamation.
+                if (!queue.offer(chunk)) {
+                    chunk.markToDeallocate();
+                }
             }
             return null;
         }
@@ -731,6 +766,7 @@ final class AdaptivePoolingAllocator {
 
         @Override
         public Chunk newChunkAllocation(int promptingSize, Magazine magazine) {
+            chunkRegistry.checkPooledChunkCeiling();
             AbstractByteBuf chunkBuffer = chunkAllocator.allocate(chunkSize, chunkSize);
             assert chunkBuffer.capacity() == chunkSize;
             SizeClassedChunk chunk = new SizeClassedChunk(chunkBuffer, magazine, this);
@@ -1053,6 +1089,11 @@ final class AdaptivePoolingAllocator {
 
     private static final class ChunkRegistry {
         private final LongAdder totalCapacity = new LongAdder();
+        private final LongAdder pooledChunkCount = new LongAdder();
+        // One-shot latch: we warn once and then go silent. A volatile boolean is enough — the race
+        // where two threads both see `false` and both log is harmless (two log lines instead of one)
+        // and not worth a CAS on the chunk-allocation path.
+        private volatile boolean ceilingWarned;
 
         public long totalCapacity() {
             return totalCapacity.sum();
@@ -1060,10 +1101,41 @@ final class AdaptivePoolingAllocator {
 
         public void add(Chunk chunk) {
             totalCapacity.add(chunk.capacity());
+            if (chunk.pooled) {
+                pooledChunkCount.increment();
+            }
         }
 
         public void remove(Chunk chunk) {
             totalCapacity.add(-chunk.capacity());
+            if (chunk.pooled) {
+                pooledChunkCount.decrement();
+            }
+        }
+
+        /**
+         * Called from {@link SizeClassChunkController#newChunkAllocation} — the cold path that runs
+         * only when both the magazine's {@code current}/{@code nextInLine} slots and the shared chunk
+         * queue are empty. The {@link LongAdder#sum()} cost (one volatile read per stripe) is
+         * dominated by the direct-buffer allocation that immediately follows, so this check is
+         * effectively free. Exceeding the ceiling is logged once per allocator instance and does not
+         * alter behaviour: the goal is observability ahead of {@code OutOfDirectMemoryError}, not
+         * interference with allocation.
+         */
+        void checkPooledChunkCeiling() {
+            if (POOLED_CHUNK_COUNT_CEILING <= 0 || ceilingWarned) {
+                return;
+            }
+            long live = pooledChunkCount.sum();
+            if (live > POOLED_CHUNK_COUNT_CEILING) {
+                ceilingWarned = true;
+                logger.warn(
+                        "AdaptivePoolingAllocator live pooled chunk count ({}) exceeded ceiling ({}). " +
+                        "Chunks may be orphaned — not attached to any Magazine, ChunkCache, or " +
+                        "marked for deallocation. This precedes OutOfDirectMemoryError. " +
+                        "Tune via -Dio.netty.allocator.adaptive.pooledChunkCountCeiling=<n> (<=0 disables).",
+                        live, POOLED_CHUNK_COUNT_CEILING);
+            }
         }
     }
 
@@ -1075,7 +1147,7 @@ final class AdaptivePoolingAllocator {
         // This is safe to do even on native-image.
         private final RefCnt refCnt = new RefCnt();
         private final int capacity;
-        private final boolean pooled;
+        final boolean pooled;
         protected int allocatedBytes;
 
         Chunk() {
