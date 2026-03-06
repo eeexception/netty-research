@@ -128,20 +128,42 @@ public class AdaptiveByteBufAllocatorTest extends AbstractByteBufAllocatorTest<A
         for (int i = 0; i < buffersPerChunk; i++) {
             bufs.add(allocator.heapBuffer(256));
         }
+        // Chunk A is full; the (buffersPerChunk + 1)-th allocation forced the magazine to rotate.
+        // At rotation time A had zero free segments, so offerChunk() rejected it (exhausted chunks
+        // are not queued — they waste a bounded-queue slot and would force pollChunk() into a racy
+        // rotate-past-dead-entry dance). A is markToDeallocate()'d instead and the state machine
+        // will free it once every segment returns. For now both A (marked, segments held) and
+        // chunk B (the new current) are live.
         assertEquals(2 * usedHeapMemory, allocator.usedHeapMemory());
         bufs.pop().release();
+        // One segment returned to A's freelist. A is still marked, not yet deallocated (segments
+        // remain outstanding). B unchanged. Still two chunks live.
         assertEquals(2 * usedHeapMemory, allocator.usedHeapMemory());
         while (!bufs.isEmpty()) {
             bufs.pop().release();
         }
-        assertEquals(2 * usedHeapMemory, allocator.usedHeapMemory());
+        // All of A's segments are back; the state machine's deallocateIfNeeded() saw
+        // totalFree == segments and transitioned A to DEALLOCATED. Only B (the magazine's
+        // current chunk, now fully free) remains parked. Previously — before offerChunk()
+        // gated exhausted chunks — A would have sat in the reuse queue and this would have
+        // been 2*usedHeapMemory; the gate trades one extra chunk-allocation on the next
+        // burst for a tighter retained-memory floor and the removal of the racy poll-rotate.
+        assertEquals(usedHeapMemory, allocator.usedHeapMemory());
         for (int i = 0; i < 2 * buffersPerChunk; i++) {
             bufs.add(allocator.heapBuffer(256));
         }
+        // B is refilled and rotated (marked, since exhausted at rotation); a fresh chunk C is
+        // allocated and then also filled and marked. Two live chunks, both marked, each fully
+        // claimed — same footprint as before the fix, because the gate only changes what
+        // happens to a chunk *after* its segments have been released, not while they're held.
         assertEquals(2 * usedHeapMemory, allocator.usedHeapMemory());
         while (!bufs.isEmpty()) {
             bufs.pop().release();
         }
+        // Both marked chunks drain to DEALLOCATED. Nothing is parked in a magazine slot
+        // (current was nulled when the last chunk rotated), nothing is in the queue (both
+        // were rejected at offer time for being exhausted). Allocator returns to empty.
+        assertEquals(0, allocator.usedHeapMemory());
     }
 
     @ParameterizedTest

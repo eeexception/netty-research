@@ -531,33 +531,28 @@ final class AdaptivePoolingAllocator {
 
         @Override
         public SizeClassedChunk pollChunk(int size) {
-            // we really don't care about size here since the sized class chunk q
-            // just care about segments of fixed size!
-            Queue<SizeClassedChunk> queue = this.queue;
-            for (int i = 0; i < CHUNK_REUSE_QUEUE; i++) {
-                SizeClassedChunk chunk = queue.poll();
-                if (chunk == null) {
-                    return null;
-                }
-                if (chunk.hasRemainingCapacity()) {
-                    return chunk;
-                }
-                // The queue is bounded (MpmcArrayQueue). Between our poll() above and this re-offer,
-                // a concurrent releaseFromMagazine() may have filled the slot we vacated; offer()
-                // then returns false and the chunk would be silently orphaned — still in state
-                // AVAILABLE, so releaseSegment() never triggers deallocation. Marking it here
-                // restores the invariant that every chunk removed from the cache is either returned
-                // to the caller or explicitly handed off for reclamation.
-                if (!queue.offer(chunk)) {
-                    chunk.markToDeallocate();
-                }
-            }
-            return null;
+            // We don't care about size here — the size-classed chunk queue only holds chunks
+            // with fixed-size segments, and offerChunk() below guarantees every queued chunk
+            // has at least one free segment. Once detached from a magazine, a chunk's free
+            // count is monotonically increasing (releases only, no new claims), so anything
+            // that was usable at offer time is still usable now. No rotation needed.
+            return queue.poll();
         }
 
         @Override
         public boolean offerChunk(Chunk chunk) {
-            return queue.offer((SizeClassedChunk) chunk);
+            SizeClassedChunk c = (SizeClassedChunk) chunk;
+            // An exhausted chunk (every segment held by a live buffer) is useless in a bounded
+            // reuse queue — it can't satisfy an allocation and it blocks a slot that a usable
+            // chunk could occupy. Reject it; the caller (releaseFromMagazine) already handles
+            // rejection by invoking markToDeallocate(), and the state machine then deallocates
+            // once the last segment is returned. This also removes the need for pollChunk() to
+            // rotate past dead entries — a pattern that is inherently racy on an MPMC queue
+            // and was the root cause of the orphaned-chunk leak under contention.
+            if (!c.hasRemainingCapacity()) {
+                return false;
+            }
+            return queue.offer(c);
         }
     }
 
